@@ -1,3 +1,7 @@
-../Core/Src/fir.c:210:6:setNtaps	1
-../Core/Src/fir.c:213:6:setCoefs	1
-../Core/Src/fir.c:217:9:updateFIR	5
+../Core/Src/fir.c:541:6:FIR_SelectHighAttenuation	1
+../Core/Src/fir.c:545:9:FIR_IsHighAttenuation	1
+../Core/Src/fir.c:549:6:FIR_Init	6
+../Core/Src/fir.c:565:6:FIR_SetDecimation	8
+../Core/Src/fir.c:588:6:FIR_PushBit	3
+../Core/Src/fir.c:597:6:FIR_CaptureOutput	1
+../Core/Src/fir.c:615:9:FIR_GetOutput	10

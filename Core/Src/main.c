@@ -22,6 +22,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "fir.h"
+#include <string.h>
+#include <limits.h>
+#include <stdint.h>
 
 /* USER CODE END Includes */
 
@@ -66,319 +69,362 @@ static void MX_TIM3_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM4_Init(void);
 /* USER CODE BEGIN PFP */
-volatile uint16_t clockCounter = 0;
-volatile int32_t decRatio = 32; // 14bit output
-volatile uint8_t sendFlag = 0;
-volatile uint8_t uartDmaFlag = 0;
-volatile uint8_t dmaBuff[128]={'t','e','s','t','\r','\n'};
-volatile uint8_t dmaSize = 0;
+#define MODE_SWITCH  0U
+#define MODE_TRACK   1U
+#define MODE_SAR     2U
+#define MODE_RAW     3U
+#define MODE_SD      4U
+#define UART_TX_RING_SIZE 4096U
+#define UART_TX_RING_MASK (UART_TX_RING_SIZE - 1U)
+#define UART_TX_BURST_MIN 96U
 
-uint8_t printNumToBuff(uint8_t offset, uint8_t *buff, int32_t val, uint8_t dig, uint8_t signs) ;
-volatile int32_t actFirValDec = 0;
-volatile uint8_t actAdcFlag = 0;
-volatile uint8_t adcRunning = 0;
-volatile int32_t actFirVal = 0;
-volatile int32_t actAdcVal = 0;
-volatile float outValue = 0;
-volatile int32_t accValue = 0;
+/* TRACK ADC: internal TIM4 1/10/50 kHz. SAR/RAW/SD: external PB3/SD_CLK.
+ * TIM2: short DAC latch delays; TIM3: status LEDs. */
+static volatile uint8_t appMode = MODE_TRACK;
+static volatile uint8_t trackingStreamEnabled = 1U; // Tracking UART stream active immediately after reset
+static volatile uint16_t decRatio = 32U;
+static uint8_t rxData = 0;
+static volatile uint8_t pendingCommand = 0;
 
-#define OFFmode	0
-#define FIRmode	1
-#define MAmode	2
-#define SARmode	3
-#define RAWmode	4
-#define SINCmode 5
-#define TRACKmode 6
+/* 1-bit sigma-delta moving average (exact integer accumulator). */
+typedef struct {
+    uint32_t bits[32];
+    int32_t sum;
+    uint16_t index;
+    uint16_t count;
+} MA1_t;
+static MA1_t ma1;
 
-volatile uint8_t mode = OFFmode;
-volatile uint8_t rxData = 0;
+typedef struct {
+    uint32_t i1, i2, i3;
+    uint32_t d1, d2, d3;
+    uint16_t phase;
+} SINC3_t;
+static SINC3_t sinc3;
 
-volatile int64_t Integrator_1 = 0;
-volatile int64_t Integrator_2 = 0;
-volatile int64_t Integrator_3 = 0;
-volatile int64_t Integrator_3_d2 = 0;
-volatile int64_t diff_1 = 0;
-volatile int64_t diff_2 = 0;
-volatile int64_t diff_3 = 0;
-volatile int64_t diff_1_d = 0;
-volatile int64_t diff_2_d = 0;
+static volatile uint8_t samplePending = 0;
+static volatile uint8_t adcReady = 0;
+static volatile uint16_t sampleRatio = 32U;
+static volatile int32_t sampleSincRaw = 0;
+static volatile int32_t sampleMaSum = 0;
+static volatile uint16_t sampleMaCount = 0;
+static volatile uint16_t sampleAdc = 0;
+static volatile uint32_t sampleStartMs = 0;
+volatile uint32_t appDroppedSamples = 0;
+volatile uint32_t appDroppedUartLines = 0;
+volatile uint32_t appAdcErrors = 0;
 
-volatile int32_t uartRxCt=0;
-volatile int32_t uartTxCt=0;
-volatile float MAoutput = 0;
+/* The active mode is the only producer: TRACK in TIM4, RAW in EXTI,
+ * SAR/SD in foreground. DMA reads only txTail..txTail+txActive. */
+static uint8_t txRing[UART_TX_RING_SIZE];
+static volatile uint16_t txHead = 0;
+static volatile uint16_t txTail = 0;
+static volatile uint16_t txActive = 0;
+static volatile uint8_t txBusy = 0;
+static uint32_t txLastStartMs = 0;
 
-#define LOW		0
-#define HIGH	1
-volatile int32_t adcTrackingCount = 0;
-volatile int32_t test_cnt = 0;
+static int32_t adcTrackingCount = 0;
+static volatile uint16_t uartRxLed = 0;
+static volatile uint16_t uartTxLed = 0;
 
-MovingAverage_t ma_filter;
-volatile uint32_t lastDecRatio = 0;
-
-
+static void writeDACcode(uint8_t code);
+static void appChangeMode(uint8_t cmd);
+static void appProcessOutput(void);
+static void appUartService(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-void sincReset(void){
-	diff_1  = 0;
-	diff_3 = 0;
-	diff_2 = 0;
-	diff_1_d = 0;
-	diff_2_d = 0;
-	Integrator_1 = 0;
-	Integrator_2 = 0;
-	Integrator_3 = 0;
-	Integrator_3_d2 = 0;
+static void appResetFilters(uint16_t R){
+    memset(&sinc3, 0, sizeof(sinc3));
+    memset(&ma1, 0, sizeof(ma1));
+    decRatio = R;
+    FIR_SetDecimation(R);
 }
 
+/* CIC/SINC3: modulo 2^32 arithmetic, three integrators and combs. */
+static inline uint8_t sinc3PushBit(int32_t v, uint16_t R, int32_t *out){
+    sinc3.i1 += (uint32_t)v;
+    sinc3.i2 += sinc3.i1;
+    sinc3.i3 += sinc3.i2;
+    if(++sinc3.phase < R) return 0U;
+    sinc3.phase = 0;
+    uint32_t c1 = sinc3.i3 - sinc3.d1; sinc3.d1 = sinc3.i3;
+    uint32_t c2 = c1 - sinc3.d2;      sinc3.d2 = c1;
+    uint32_t c3 = c2 - sinc3.d3;      sinc3.d3 = c2;
+    *out = (c3 <= INT32_MAX) ? (int32_t)c3 : (int32_t)((int64_t)c3 - 4294967296LL);
+    return 1U;
+}
 
+static inline void ma1PushBit(uint8_t bit, uint16_t R){
+    uint16_t idx = ma1.index;
+    uint32_t mask = 1UL << (idx & 31U);
+    uint32_t *word = &ma1.bits[idx >> 5];
+    if(ma1.count == R) ma1.sum -= ((*word & mask) != 0U) ? 1 : -1;
+    else ma1.count++;
+    if(bit){ *word |= mask; ma1.sum++; }
+    else { *word &= ~mask; ma1.sum--; }
+    ma1.index = (uint16_t)((idx + 1U) & (R - 1U));
+}
 
+static uint8_t txQueueBytes(const uint8_t *data, uint16_t len){
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    uint16_t occupied = (uint16_t)(txHead - txTail);
+    if(len > (uint16_t)(UART_TX_RING_SIZE - occupied)){
+        appDroppedUartLines++;
+        __set_PRIMASK(primask);
+        return 0U;
+    }
+    for(uint16_t i = 0; i < len; i++) txRing[(uint16_t)(txHead + i) & UART_TX_RING_MASK] = data[i];
+    txHead = (uint16_t)(txHead + len);
+    __set_PRIMASK(primask);
+    return 1U;
+}
+
+/* Coalesce short records so RAW mode does not cause one DMA IRQ per bit. */
+static void appUartService(void){
+    if(txBusy) return;
+    uint16_t count = (uint16_t)(txHead - txTail);
+    if(count == 0U) return;
+    uint32_t now = HAL_GetTick();
+    if(count < UART_TX_BURST_MIN && (uint32_t)(now - txLastStartMs) < 2U) return;
+    uint16_t len = (uint16_t)(UART_TX_RING_SIZE - (txTail & UART_TX_RING_MASK));
+    if(len > count) len = count;
+    if(len > 1024U) len = 1024U;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if(txBusy){ __set_PRIMASK(primask); return; }
+    txActive = len;
+    txBusy = 1;
+    __set_PRIMASK(primask);
+    if(HAL_UART_Transmit_DMA(&huart1, &txRing[txTail & UART_TX_RING_MASK], len) != HAL_OK){
+        primask = __get_PRIMASK(); __disable_irq(); txBusy = 0; __set_PRIMASK(primask);
+    }else txLastStartMs = now;
+}
+
+/* Compact signed ASCII; output buffer must have >=12 bytes free. */
+static uint16_t lineAppendInt(uint8_t *dst, uint16_t pos, int32_t value){
+    char digits[10];
+    uint8_t n = 0;
+    uint32_t v;
+    if(value < 0){ dst[pos++] = '-'; v = (uint32_t)(-(int64_t)value); }
+    else { dst[pos++] = '+'; v = (uint32_t)value; }
+    do { digits[n++] = (char)('0' + v % 10U); v /= 10U; } while(v);
+    while(n) dst[pos++] = (uint8_t)digits[--n];
+    return pos;
+}
+
+static void appProcessOutput(void){
+    if(!samplePending) return;
+    if(!adcReady){
+        if((uint32_t)(HAL_GetTick() - sampleStartMs) > 10U){
+            HAL_ADC_Stop_IT(&hadc1);
+            uint32_t primask = __get_PRIMASK(); __disable_irq();
+            samplePending = 0; adcReady = 0; appAdcErrors++;
+            __set_PRIMASK(primask);
+        }
+        return;
+    }
+    uint8_t mode = appMode;
+    uint8_t line[64];
+    uint16_t pos = 0;
+    int32_t adc = (int32_t)sampleAdc;
+    pos = lineAppendInt(line, pos, adc);
+    line[pos++] = ' ';
+    if(mode == MODE_SAR){
+        line[pos++] = '0'; line[pos++] = ' '; line[pos++] = '0';
+    }else if(mode == MODE_SD){
+        uint16_t R = sampleRatio;
+        int32_t fir = FIR_GetOutput();
+        int32_t sinc = (int32_t)(((int64_t)sampleSincRaw * 10000LL) / ((int64_t)R * R * R));
+        int32_t ma = ((int32_t)sampleMaSum * 10000) / (int32_t)sampleMaCount;
+        pos = lineAppendInt(line, pos, sinc); line[pos++] = ' ';
+        pos = lineAppendInt(line, pos, ma);   line[pos++] = ' ';
+        pos = lineAppendInt(line, pos, fir);
+    }
+    line[pos++] = '\r'; line[pos++] = '\n';
+    if(mode == MODE_SAR || mode == MODE_SD) (void)txQueueBytes(line, pos);
+    uint32_t primask = __get_PRIMASK(); __disable_irq();
+    samplePending = 0;
+    adcReady = 0;
+    __set_PRIMASK(primask);
+}
+
+static void appChangeMode(uint8_t cmd){
+    uint8_t newMode;
+    uint16_t newRatio = 32U;
+    uint16_t trackingArr = 999U;
+    switch(cmd){
+        case 'h': newMode = MODE_SAR; break; // PB3 external clock, max 5 kHz
+        case 'i': newMode = MODE_RAW; break; // PB3 external clock, max 50 kHz
+        case 'j': newMode = MODE_SD; newRatio = 32U; break;
+        case 'k': newMode = MODE_SD; newRatio = 64U; break;
+        case 'l': newMode = MODE_SD; newRatio = 128U; break;
+        case 'm': newMode = MODE_SD; newRatio = 256U; break;
+        case 'n': newMode = MODE_SD; newRatio = 512U; break;
+        case 'o': newMode = MODE_SD; newRatio = 1024U; break;
+        case 'r': newMode = MODE_TRACK; trackingArr = 999U; break; // TIM4: 1 kHz
+        case 's': newMode = MODE_TRACK; trackingArr = 99U;  break; // TIM4: 10 kHz
+        case 't': newMode = MODE_TRACK; trackingArr = 19U;  break; // TIM4: 50 kHz
+        default: return;
+    }
+    if(newMode != MODE_TRACK && appMode == newMode && (newMode != MODE_SD || decRatio == newRatio)) return;
+
+    /* Suppress both acquisition ISRs while changing clocks and resetting filters. */
+    uint32_t primask = __get_PRIMASK(); __disable_irq();
+    appMode = MODE_SWITCH;
+    trackingStreamEnabled = 0U;
+    __set_PRIMASK(primask);
+    HAL_NVIC_DisableIRQ(EXTI3_IRQn); // External clock is not needed in TRACK mode
+    (void)HAL_TIM_Base_Stop_IT(&htim4);
+    (void)HAL_ADC_Stop_IT(&hadc1);
+
+    primask = __get_PRIMASK(); __disable_irq();
+    samplePending = 0U; adcReady = 0U;
+    /* Let an active DMA finish; remove any older records from the queue. */
+    txHead = (uint16_t)(txTail + (txBusy ? txActive : 0U));
+    __set_PRIMASK(primask);
+
+    if(newMode == MODE_SD) appResetFilters(newRatio);
+    if(newMode == MODE_TRACK){
+        __HAL_TIM_SET_AUTORELOAD(&htim4, trackingArr);
+        __HAL_TIM_SET_COUNTER(&htim4, 0U);
+        __HAL_TIM_CLEAR_FLAG(&htim4, TIM_FLAG_UPDATE);
+        __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
+        HAL_NVIC_ClearPendingIRQ(EXTI3_IRQn);
+        appMode = MODE_TRACK;
+        trackingStreamEnabled = 1U;
+        (void)HAL_TIM_Base_Start_IT(&htim4);
+    }else{
+        __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
+        HAL_NVIC_ClearPendingIRQ(EXTI3_IRQn);
+        appMode = newMode; // EXTI3 handles SAR, RAW and SD
+        HAL_NVIC_EnableIRQ(EXTI3_IRQn);
+    }
+}
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
-	uartRxCt=200;
-
-	Integrator_1 =0;
-	Integrator_2 =0;
-	Integrator_3 =0;
-
-	switch(rxData){
-
-
-		case 'h': mode = SARmode; decRatio = 1;    break; // SAR 0 0 ... up to 5 kHz
-		case 'i': mode = RAWmode; decRatio = 1;    break; // RAW (1/0) ... up to 50 kHz
-
-		case 'j': mode = SINCmode; decRatio = 32;   break; // SAR SINC MA ... up to 100kHz
-		case 'k': mode = SINCmode; decRatio = 64;   break; // SAR SINC MA ... up to 100kHz
-		case 'l': mode = SINCmode; decRatio = 128;  break; // SAR SINC MA ... up to 100kHz
-		case 'm': mode = SINCmode; decRatio = 256;  break; // SAR SINC MA ... up to 100kHz
-		case 'n': mode = SINCmode; decRatio = 512;  break; // SAR SINC MA ... up to 100kHz
-		case 'o': mode = SINCmode; decRatio = 1024; break; // SAR SINC MA ... up to 100kHz
-
-		case 'r': mode = TRACKmode; htim4.Instance->ARR = 999; break; // 1kHz
-		case 's': mode = TRACKmode; htim4.Instance->ARR = 99; break; // 10kHz
-		case 't': mode = TRACKmode; htim4.Instance->ARR = 19; break; // 50kHz
-
-		default: break;
-	}
-	if(lastDecRatio != decRatio){
-		lastDecRatio = decRatio;
-		MovingAverage_SetSize(&ma_filter, decRatio);
-		sincReset();
-	}
-
-	  UART_Start_Receive_IT(&huart1, (uint8_t*)&rxData, 1);
-}
-
-void EXTI3_IRQHandler(void){
-	if(__HAL_GPIO_EXTI_GET_IT(SD_CLK_Pin) != 0x00u) {
-	    __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
-	    if(mode!=RAWmode){
-    	if(mode!=SARmode){
-    		if(mode!=OFFmode){
-    			int32_t data_in = 0;
-				if(HAL_GPIO_ReadPin(SD_DOUT_GPIO_Port, SD_DOUT_Pin)==GPIO_PIN_RESET){
-					//accValue += 10000;
-					data_in = 1;
-					//if(mode == FIRmode){
-					//	actFirVal = updateFIR(+10000);
-					//}
-				}else{
-					//accValue -= 10000;
-					data_in = -1;
-					//if(mode == FIRmode){
-					//	actFirVal = updateFIR(-10000);
-					//}
-				}
-		        MAoutput = MovingAverage_Update(&ma_filter, data_in*10000);
-
-				if(clockCounter<(decRatio-1)){
-					clockCounter++;
-				}else{
-					clockCounter=0;
-
-
-					diff_3 = diff_2 - diff_2_d;
-					diff_2_d = diff_2;
-					diff_2 = diff_1 - diff_1_d;
-					diff_1_d = diff_1;
-					diff_1 = Integrator_3 - Integrator_3_d2;
-					Integrator_3_d2 = Integrator_3;
-
-					outValue = diff_3*10000.0f;
-
-					accValue = 0;
-					sendFlag = 1;
-					if(adcRunning==0){
-						HAL_ADC_Start_IT(&hadc1);
-						adcRunning = 1;
-					}
-				}
-				Integrator_3 += Integrator_2;
-				Integrator_2 += Integrator_1;
-				Integrator_1 += data_in;
-    		}
-    	}else{
-			actFirValDec = 0;
-			outValue = 0;
-			sendFlag = 1;
-    		if(adcRunning==0){
-    	 	  HAL_ADC_Start_IT(&hadc1);
-    	 	  adcRunning = 1;
-    		}
-			}
-		} else {
-			if (HAL_GPIO_ReadPin(SD_DOUT_GPIO_Port, SD_DOUT_Pin) == GPIO_PIN_RESET) {
-				if (uartDmaFlag == 0) {
-					dmaSize = 0;
-					*(dmaBuff + dmaSize) = '0';
-					dmaSize++;
-					*(dmaBuff + dmaSize) = '\n';
-					dmaSize++;
-					HAL_UART_Transmit_DMA(&huart1, (uint8_t*)dmaBuff, dmaSize);
-					uartDmaFlag = 1;
-				}
-			} else {
-				if (uartDmaFlag == 0) {
-					dmaSize = 0;
-					*(dmaBuff + dmaSize) = '1';
-					dmaSize++;
-					*(dmaBuff + dmaSize) = '\n';
-					dmaSize++;
-					HAL_UART_Transmit_DMA(&huart1, (uint8_t*)dmaBuff, dmaSize);
-					uartDmaFlag = 1;
-				}
-			}
-		}
-	}
+    if(huart != &huart1) return;
+    pendingCommand = rxData;
+    uartRxLed = 30U;
+    (void)HAL_UART_Receive_IT(&huart1, &rxData, 1U);
 }
 
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
-	uartDmaFlag  = 0;
-	uartTxCt=200;
-}
-
-uint8_t printNumToBuff(uint8_t offset, uint8_t *buff, int32_t val, uint8_t dig, uint8_t signs) {
-	uint8_t pos = offset;
-	uint8_t i = 0;
-	uint8_t digits[40];
-
-	if (val < 0) {
-		val *= -1;
-		*(buff+pos) = '-';
-		pos++;
-	} else {
-		if(signs){
-			*(buff+pos) = '+';
-			pos++;
-		}
-	}
-
-		while (val > 0) {
-			digits[i] = val % 10;
-			val /= 10;
-			i++;
-		}
-		for (uint8_t x = dig; x > 0; x--) {
-			if (i < x) {
-				*(buff+pos) = '0';
-				pos++;
-			}
-		}
-		for (uint8_t x = 0; x < i; x++) {
-			*(buff+pos)  = digits[i - x - 1] + 0x30;
-			pos++;
-		}
-		return pos;
+    if(huart != &huart1) return;
+    txTail = (uint16_t)(txTail + txActive);
+    txActive = 0U;
+    txBusy = 0U;
+    uartTxLed = 30U;
 }
 
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc){
-	  adcRunning = 0;
-	  actAdcVal = HAL_ADC_GetValue(hadc);
-	  actAdcFlag = 1;
+    if(hadc != &hadc1) return;
+    sampleAdc = (uint16_t)HAL_ADC_GetValue(hadc);
+    adcReady = 1;
 }
 
-
-
-
-void myDelayUs(uint32_t time){
-htim2.Instance->CNT = 0;
-while((htim2.Instance->CNT)<time);
+static void myDelayUs(uint32_t time){
+    htim2.Instance->CNT = 0;
+    while(htim2.Instance->CNT < time) { }
 }
 
-
-void writeGPIO(uint8_t pinNum, uint8_t state){
-switch(pinNum){
-case 0: if(state){HAL_GPIO_WritePin(GPIO0_GPIO_Port, GPIO0_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO0_GPIO_Port, GPIO0_Pin, GPIO_PIN_RESET);} break;
-case 1: if(state){HAL_GPIO_WritePin(GPIO1_GPIO_Port, GPIO1_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO1_GPIO_Port, GPIO1_Pin, GPIO_PIN_RESET);}break;
-case 2: if(state){HAL_GPIO_WritePin(GPIO2_GPIO_Port, GPIO2_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO2_GPIO_Port, GPIO2_Pin, GPIO_PIN_RESET);}break;
-case 3: if(state){HAL_GPIO_WritePin(GPIO3_GPIO_Port, GPIO3_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO3_GPIO_Port, GPIO3_Pin, GPIO_PIN_RESET);}break;
-case 4: if(state){HAL_GPIO_WritePin(GPIO4_GPIO_Port, GPIO4_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO4_GPIO_Port, GPIO4_Pin, GPIO_PIN_RESET);}break;
-case 5: if(state){HAL_GPIO_WritePin(GPIO5_GPIO_Port, GPIO5_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO5_GPIO_Port, GPIO5_Pin, GPIO_PIN_RESET);}break;
-case 6: if(state){HAL_GPIO_WritePin(GPIO6_GPIO_Port, GPIO6_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO6_GPIO_Port, GPIO6_Pin, GPIO_PIN_RESET);}break;
-case 7: if(state){HAL_GPIO_WritePin(GPIO7_GPIO_Port, GPIO7_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO7_GPIO_Port, GPIO7_Pin, GPIO_PIN_RESET);}break;
-case 8: if(state){HAL_GPIO_WritePin(GPIO8_GPIO_Port, GPIO8_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO8_GPIO_Port, GPIO8_Pin, GPIO_PIN_RESET);}break;
-case 9: if(state){HAL_GPIO_WritePin(GPIO9_GPIO_Port, GPIO9_Pin, GPIO_PIN_SET);}else{HAL_GPIO_WritePin(GPIO9_GPIO_Port, GPIO9_Pin, GPIO_PIN_RESET);}break;
-default: break;
-}
-}
-
-void writeDACcode(uint8_t code){
-writeGPIO(4, LOW);
-if(code&1){writeGPIO(3, HIGH);}else{writeGPIO(3, LOW);}
-if(code&2){writeGPIO(2, HIGH);}else{writeGPIO(2, LOW);}
-if(code&4){writeGPIO(1, HIGH);}else{writeGPIO(1, LOW);}
-if(code&8){writeGPIO(0, HIGH);}else{writeGPIO(0, LOW);}
-myDelayUs(1);
-writeGPIO(4, HIGH);
-myDelayUs(1);
+static void writeGPIO(uint8_t pinNum, uint8_t state){
+    GPIO_TypeDef *port;
+    uint16_t pin;
+    switch(pinNum){
+        case 0: port=GPIO0_GPIO_Port; pin=GPIO0_Pin; break;
+        case 1: port=GPIO1_GPIO_Port; pin=GPIO1_Pin; break;
+        case 2: port=GPIO2_GPIO_Port; pin=GPIO2_Pin; break;
+        case 3: port=GPIO3_GPIO_Port; pin=GPIO3_Pin; break;
+        case 4: port=GPIO4_GPIO_Port; pin=GPIO4_Pin; break;
+        case 5: port=GPIO5_GPIO_Port; pin=GPIO5_Pin; break;
+        case 6: port=GPIO6_GPIO_Port; pin=GPIO6_Pin; break;
+        case 7: port=GPIO7_GPIO_Port; pin=GPIO7_Pin; break;
+        case 8: port=GPIO8_GPIO_Port; pin=GPIO8_Pin; break;
+        case 9: port=GPIO9_GPIO_Port; pin=GPIO9_Pin; break;
+        default: return;
+    }
+    HAL_GPIO_WritePin(port, pin, state ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
-void adcTracking(void){
-	if(HAL_GPIO_ReadPin(SD_CNT_GPIO_Port, SD_CNT_Pin)==GPIO_PIN_SET){
-		adcTrackingCount--;
-	}else{
-		adcTrackingCount++;
-	}
-	if(adcTrackingCount<0){
-		adcTrackingCount = 0;
-	}
-	if(adcTrackingCount>15){
-		adcTrackingCount = 15;
-	}
-	writeDACcode(adcTrackingCount);
-	if(uartDmaFlag == 0){
-		dmaSize = 1;
-		*(dmaBuff+0) = adcTrackingCount;
-		HAL_UART_Transmit_IT(&huart1, (uint8_t*)dmaBuff, dmaSize);
-		uartDmaFlag = 1;
-	}
+static void writeDACcode(uint8_t code){
+    writeGPIO(4U, 0U);
+    writeGPIO(3U, (uint8_t)((code & 1U) != 0U));
+    writeGPIO(2U, (uint8_t)((code & 2U) != 0U));
+    writeGPIO(1U, (uint8_t)((code & 4U) != 0U));
+    writeGPIO(0U, (uint8_t)((code & 8U) != 0U));
+    myDelayUs(1U);
+    writeGPIO(4U, 1U);
+    myDelayUs(1U);
 }
 
+static void adcTracking(void){
+    if((SD_CNT_GPIO_Port->IDR & SD_CNT_Pin) != 0U) adcTrackingCount--;
+    else adcTrackingCount++;
+    if(adcTrackingCount < 0) adcTrackingCount = 0;
+    if(adcTrackingCount > 15) adcTrackingCount = 15;
+    writeDACcode((uint8_t)adcTrackingCount);
+}
+
+/* Only SAR, RAW and SD are clocked by falling edges on PB3/SD_CLK. */
+void EXTI3_IRQHandler(void){
+    if(__HAL_GPIO_EXTI_GET_IT(SD_CLK_Pin) == 0U) return;
+    __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
+    uint8_t mode = appMode;
+    if(mode == MODE_TRACK || mode == MODE_SWITCH) return;
+
+    uint8_t bit = ((SD_DOUT_GPIO_Port->IDR & SD_DOUT_Pin) != 0U) ? 1U : 0U;
+    if(mode == MODE_RAW){
+        uint8_t txt[2] = {bit ? '1' : '0', '\n'};
+        (void)txQueueBytes(txt, 2U);
+        return;
+    }
+    if(mode == MODE_SAR){
+        if(samplePending){ appDroppedSamples++; return; }
+        samplePending = 1U;
+        adcReady = 0U;
+        sampleStartMs = HAL_GetTick();
+        if(HAL_ADC_Start_IT(&hadc1) != HAL_OK){ samplePending = 0U; appAdcErrors++; }
+        return;
+    }
+    if(mode == MODE_SD){
+        uint16_t R = decRatio;
+        int32_t value = bit ? -1 : 1; // Original polarity: PB6=0 -> +1
+        ma1PushBit((uint8_t)(value > 0), R);
+        FIR_PushBit((uint8_t)(value > 0));
+        int32_t sincValue = 0;
+        if(!sinc3PushBit(value, R, &sincValue)) return;
+        if(samplePending){ appDroppedSamples++; return; }
+        sampleSincRaw = sincValue;
+        sampleMaSum = ma1.sum;
+        sampleMaCount = ma1.count;
+        sampleRatio = R;
+        FIR_CaptureOutput();
+        samplePending = 1U;
+        adcReady = 0U;
+        sampleStartMs = HAL_GetTick();
+        if(HAL_ADC_Start_IT(&hadc1) != HAL_OK){ samplePending = 0U; appAdcErrors++; }
+    }
+}
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
-if(htim==&htim3){
-	if(uartRxCt>0){
-		HAL_GPIO_WritePin(LED_B_GPIO_Port, LED_B_Pin, GPIO_PIN_SET);
-		uartRxCt--;
-	}else{
-		HAL_GPIO_WritePin(LED_B_GPIO_Port, LED_B_Pin, GPIO_PIN_RESET);
-	}
-	if(uartTxCt>0){
-		HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_SET);
-		uartTxCt--;
-	}else{
-		HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_RESET);
-	}
+    if(htim == &htim4){
+        if(appMode == MODE_TRACK){
+            adcTracking();
+            if(trackingStreamEnabled){
+                uint8_t code = (uint8_t)adcTrackingCount; // Original binary 0..15 protocol
+                (void)txQueueBytes(&code, 1U);
+            }
+        }
+        return;
+    }
+    if(htim != &htim3) return;
+    if(uartRxLed){ uartRxLed--; HAL_GPIO_WritePin(LED_B_GPIO_Port, LED_B_Pin, GPIO_PIN_SET); }
+    else HAL_GPIO_WritePin(LED_B_GPIO_Port, LED_B_Pin, GPIO_PIN_RESET);
+    if(uartTxLed){ uartTxLed--; HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_SET); }
+    else HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_RESET);
 }
-if(htim==&htim4){
-	if(mode==TRACKmode){
-		adcTracking();
-	}
-}
-}
-
-
-
 /* USER CODE END 0 */
 
 /**
@@ -397,7 +443,7 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-  HAL_Delay(1000);
+  /* No extra startup delay: start tracking stream immediately after peripheral init. */
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -417,24 +463,17 @@ int main(void)
   MX_TIM2_Init();
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
-
-  MovingAverage_Init(&ma_filter, 32);
-
-  HAL_TIM_Base_Start(&htim2);
-  HAL_Delay(100);
-  for(uint8_t i=0;i<5;i++){
-	  HAL_GPIO_WritePin(LED_B_GPIO_Port, LED_B_Pin, GPIO_PIN_SET);
-	  HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_SET);
-	  HAL_Delay(250);
-	  HAL_GPIO_WritePin(LED_B_GPIO_Port, LED_B_Pin, GPIO_PIN_RESET);
-	  HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_RESET);
-	  HAL_Delay(250);
-  }
-  UART_Start_Receive_IT(&huart1, (uint8_t*)&rxData, 1);
-  HAL_TIM_Base_Start_IT(&htim3);
+  FIR_Init();
+  FIR_SelectHighAttenuation(1U);  // FIR100 is always the fourth SD column
+  appResetFilters(32U);
+  HAL_TIM_Base_Start(&htim2);     // Short DAC latch timing
+  HAL_TIM_Base_Start_IT(&htim3);  // Activity LEDs
+  (void)HAL_UART_Receive_IT(&huart1, &rxData, 1U);
+  appMode = MODE_TRACK;           // Startup: TIM4 tracking at 10 kHz, UART stream on
+  trackingStreamEnabled = 1U;
+  HAL_NVIC_DisableIRQ(EXTI3_IRQn); // No spurious external IRQ during tracking
+  __HAL_TIM_CLEAR_FLAG(&htim4, TIM_FLAG_UPDATE);
   HAL_TIM_Base_Start_IT(&htim4);
-
-
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -444,46 +483,10 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  if((mode!=RAWmode)&&(mode!=OFFmode)&&(mode!=TRACKmode)&&(sendFlag==1)&&(actAdcFlag==1)){
-		  if(uartDmaFlag == 0){
-			  dmaSize = printNumToBuff(0, (uint8_t*)dmaBuff, actAdcVal, 1, 1);
-			  *(dmaBuff+dmaSize) = ' ';
-			  dmaSize++;
-			  dmaSize = printNumToBuff(dmaSize, (uint8_t*)dmaBuff, outValue/(decRatio*decRatio*decRatio), 1, 1);
-			  *(dmaBuff+dmaSize) = ' ';
-			  dmaSize++;
-			  dmaSize = printNumToBuff(dmaSize, (uint8_t*)dmaBuff, MAoutput, 1, 1);
-			  *(dmaBuff+dmaSize) = '\r';
-			  dmaSize++;
-			  *(dmaBuff+dmaSize) = '\n';
-			  dmaSize++;
-			  HAL_UART_Transmit_DMA(&huart1, (uint8_t*)dmaBuff, dmaSize);
-			  uartDmaFlag = 1;
-		  }
-		  sendFlag = 0;
-		  actAdcFlag = 0;
-	  }else if(mode==OFFmode){
-		  if(uartDmaFlag == 0){
-			  dmaSize = printNumToBuff(0, (uint8_t*)dmaBuff, test_cnt, 1, 1);
-			  *(dmaBuff+dmaSize) = ' ';
-			  dmaSize++;
-			  dmaSize = printNumToBuff(dmaSize, (uint8_t*)dmaBuff, test_cnt, 1, 1);
-			  *(dmaBuff+dmaSize) = ' ';
-			  dmaSize++;
-			  dmaSize = printNumToBuff(dmaSize, (uint8_t*)dmaBuff, test_cnt, 1, 1);
-			  *(dmaBuff+dmaSize) = '\r';
-			  dmaSize++;
-			  *(dmaBuff+dmaSize) = '\n';
-			  dmaSize++;
-			  HAL_UART_Transmit_DMA(&huart1, (uint8_t*)dmaBuff, dmaSize);
-			  uartDmaFlag = 1;
-			  test_cnt++;
-			  if(test_cnt>1000){
-				  test_cnt=-1000;
-			  }
-		  }
-		  HAL_Delay(100);
-	  }
+    uint8_t cmd = pendingCommand;
+    if(cmd){ pendingCommand = 0; appChangeMode(cmd); }
+    appProcessOutput();
+    appUartService();
   }
   /* USER CODE END 3 */
 }
@@ -694,6 +697,51 @@ static void MX_TIM2_Init(void)
 }
 
 /**
+  * @brief TIM4 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM4_Init(void)
+{
+
+  /* USER CODE BEGIN TIM4_Init 0 */
+
+  /* USER CODE END TIM4_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM4_Init 1 */
+
+  /* USER CODE END TIM4_Init 1 */
+  htim4.Instance = TIM4;
+  htim4.Init.Prescaler = 167;
+  htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim4.Init.Period = 99;
+  htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim4, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM4_Init 2 */
+
+  /* USER CODE END TIM4_Init 2 */
+
+}
+
+/**
   * @brief TIM3 Initialization Function
   * @param None
   * @retval None
@@ -735,51 +783,6 @@ static void MX_TIM3_Init(void)
   /* USER CODE BEGIN TIM3_Init 2 */
 
   /* USER CODE END TIM3_Init 2 */
-
-}
-
-/**
-  * @brief TIM4 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_TIM4_Init(void)
-{
-
-  /* USER CODE BEGIN TIM4_Init 0 */
-
-  /* USER CODE END TIM4_Init 0 */
-
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-
-  /* USER CODE BEGIN TIM4_Init 1 */
-
-  /* USER CODE END TIM4_Init 1 */
-  htim4.Instance = TIM4;
-  htim4.Init.Prescaler = 167;
-  htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim4.Init.Period = 999;
-  htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim4) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim4, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM4_Init 2 */
-
-  /* USER CODE END TIM4_Init 2 */
 
 }
 

@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define MOVING_AVG_MAX_SIZE 4096
+#define MOVING_AVG_MAX_SIZE 1024
 
 typedef struct {
     float buffer[MOVING_AVG_MAX_SIZE];  // staticky alokovaný kruhový buffer

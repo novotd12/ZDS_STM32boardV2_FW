@@ -34,34 +34,34 @@ $(wildcard ../makefile.init) \
 $(wildcard ../makefile.targets) \
 
 
-BUILD_ARTIFACT_NAME := ZDS_STM32boardV2_FW
+BUILD_ARTIFACT_NAME := ZDS_STM32boardV3
 BUILD_ARTIFACT_EXTENSION := elf
 BUILD_ARTIFACT_PREFIX :=
 BUILD_ARTIFACT := $(BUILD_ARTIFACT_PREFIX)$(BUILD_ARTIFACT_NAME)$(if $(BUILD_ARTIFACT_EXTENSION),.$(BUILD_ARTIFACT_EXTENSION),)
 
 # Add inputs and outputs from these tool invocations to the build variables 
 EXECUTABLES += \
-ZDS_STM32boardV2_FW.elf \
+ZDS_STM32boardV3.elf \
 
 MAP_FILES += \
-ZDS_STM32boardV2_FW.map \
+ZDS_STM32boardV3.map \
 
 SIZE_OUTPUT += \
 default.size.stdout \
 
 OBJDUMP_LIST += \
-ZDS_STM32boardV2_FW.list \
+ZDS_STM32boardV3.list \
 
 
 # All Target
 all: main-build
 
 # Main-build Target
-main-build: ZDS_STM32boardV2_FW.elf secondary-outputs
+main-build: ZDS_STM32boardV3.elf secondary-outputs
 
 # Tool invocations
-ZDS_STM32boardV2_FW.elf ZDS_STM32boardV2_FW.map: $(OBJS) $(USER_OBJS) C:\Users\novotd12\Documents\STM32_WORKSPACE\ZDS_STM32boardV2_FW\STM32G441KBTX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "ZDS_STM32boardV2_FW.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"C:\Users\novotd12\Documents\STM32_WORKSPACE\ZDS_STM32boardV2_FW\STM32G441KBTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="ZDS_STM32boardV2_FW.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+ZDS_STM32boardV3.elf ZDS_STM32boardV3.map: $(OBJS) $(USER_OBJS) C:\Users\novotd12\Documents\STM32_WORKSPACE\ZDS_STM32boardV3\STM32G441KBTX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "ZDS_STM32boardV3.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"C:\Users\novotd12\Documents\STM32_WORKSPACE\ZDS_STM32boardV3\STM32G441KBTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="ZDS_STM32boardV3.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 
@@ -70,14 +70,14 @@ default.size.stdout: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
 	@echo 'Finished building: $@'
 	@echo ' '
 
-ZDS_STM32boardV2_FW.list: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-objdump -h -S $(EXECUTABLES) > "ZDS_STM32boardV2_FW.list"
+ZDS_STM32boardV3.list: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-objdump -h -S $(EXECUTABLES) > "ZDS_STM32boardV3.list"
 	@echo 'Finished building: $@'
 	@echo ' '
 
 # Other Targets
 clean:
-	-$(RM) ZDS_STM32boardV2_FW.elf ZDS_STM32boardV2_FW.list ZDS_STM32boardV2_FW.map default.size.stdout
+	-$(RM) ZDS_STM32boardV3.elf ZDS_STM32boardV3.list ZDS_STM32boardV3.map default.size.stdout
 	-@echo ' '
 
 secondary-outputs: $(SIZE_OUTPUT) $(OBJDUMP_LIST)

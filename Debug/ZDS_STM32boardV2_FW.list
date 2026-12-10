@@ -956,7 +956,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
  8000978:	847a      	.short	0x847a
  800097a:	07          	.byte	0x07
  800097b:	00          	.byte	0x00
-		case 't': mode = TRACKmode; htim4.Instance->ARR = 19; break; // 50kHz
+		case 't': mode = TRACKmode; htim4.Instance->ARR = 19;  break; // 50kHz
  800097c:	4b47      	ldr	r3, [pc, #284]	@ (8000a9c <HAL_UART_RxCpltCallback+0x15c>)
  800097e:	2206      	movs	r2, #6
  8000980:	701a      	strb	r2, [r3, #0]
@@ -1093,7 +1093,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
  8000a70:	62da      	str	r2, [r3, #44]	@ 0x2c
  8000a72:	4b0c      	ldr	r3, [pc, #48]	@ (8000aa4 <HAL_UART_RxCpltCallback+0x164>)
  8000a74:	e78a      	b.n	800098c <HAL_UART_RxCpltCallback+0x4c>
-		case 's': mode = TRACKmode; htim4.Instance->ARR = 99; break; // 10kHz
+		case 's': mode = TRACKmode; htim4.Instance->ARR = 99;  break; // 10kHz
  8000a76:	4b09      	ldr	r3, [pc, #36]	@ (8000a9c <HAL_UART_RxCpltCallback+0x15c>)
  8000a78:	2206      	movs	r2, #6
  8000a7a:	701a      	strb	r2, [r3, #0]

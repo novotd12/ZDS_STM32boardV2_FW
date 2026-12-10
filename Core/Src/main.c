@@ -74,11 +74,13 @@ static void MX_TIM4_Init(void);
 #define MODE_SAR     2U
 #define MODE_RAW     3U
 #define MODE_SD      4U
+#define MODE_ADC_AUTO 5U
 #define UART_TX_RING_SIZE 4096U
 #define UART_TX_RING_MASK (UART_TX_RING_SIZE - 1U)
 #define UART_TX_BURST_MIN 96U
 
 /* TRACK ADC: internal TIM4 1/10/50 kHz. SAR/RAW/SD: external PB3/SD_CLK.
+ * ADC_AUTO: ADC1 triggered directly by TIM4 TRGO at 20/350 Sa/s.
  * TIM2: short DAC latch delays; TIM3: status LEDs. */
 static volatile uint8_t appMode = MODE_TRACK;
 static volatile uint8_t trackingStreamEnabled = 1U; // Tracking UART stream active immediately after reset
@@ -115,7 +117,8 @@ volatile uint32_t appDroppedUartLines = 0;
 volatile uint32_t appAdcErrors = 0;
 
 /* The active mode is the only producer: TRACK in TIM4, RAW in EXTI,
- * SAR/SD in foreground. DMA reads only txTail..txTail+txActive. */
+ * SAR/SD in foreground, ADC_AUTO in ADC completion IRQ.
+ * DMA reads only txTail..txTail+txActive. */
 static uint8_t txRing[UART_TX_RING_SIZE];
 static volatile uint16_t txHead = 0;
 static volatile uint16_t txTail = 0;
@@ -251,10 +254,28 @@ static void appProcessOutput(void){
     __set_PRIMASK(primask);
 }
 
+/* TIM4 must be stopped before changing its time base. UG loads the buffered
+ * prescaler immediately. Do this before arming the ADC to avoid a false sample. */
+static void appConfigureTIM4(uint16_t psc, uint16_t arr, uint32_t trgo){
+    TIM_MasterConfigTypeDef master = {0};
+    htim4.Init.Prescaler = psc;
+    htim4.Init.Period = arr;
+    __HAL_TIM_SET_PRESCALER(&htim4, psc);
+    __HAL_TIM_SET_AUTORELOAD(&htim4, arr);
+    htim4.Instance->EGR = TIM_EGR_UG;
+    __HAL_TIM_SET_COUNTER(&htim4, 0U);
+    __HAL_TIM_CLEAR_FLAG(&htim4, TIM_FLAG_UPDATE);
+    HAL_NVIC_ClearPendingIRQ(TIM4_IRQn);
+    master.MasterOutputTrigger = trgo;
+    master.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+    if(HAL_TIMEx_MasterConfigSynchronization(&htim4, &master) != HAL_OK) Error_Handler();
+}
+
 static void appChangeMode(uint8_t cmd){
     uint8_t newMode;
     uint16_t newRatio = 32U;
-    uint16_t trackingArr = 999U;
+    uint16_t timerPsc = 167U;
+    uint16_t timerArr = 999U;
     switch(cmd){
         case 'h': newMode = MODE_SAR; break; // PB3 external clock, max 5 kHz
         case 'i': newMode = MODE_RAW; break; // PB3 external clock, max 50 kHz
@@ -264,21 +285,27 @@ static void appChangeMode(uint8_t cmd){
         case 'm': newMode = MODE_SD; newRatio = 256U; break;
         case 'n': newMode = MODE_SD; newRatio = 512U; break;
         case 'o': newMode = MODE_SD; newRatio = 1024U; break;
-        case 'r': newMode = MODE_TRACK; trackingArr = 999U; break; // TIM4: 1 kHz
-        case 's': newMode = MODE_TRACK; trackingArr = 99U;  break; // TIM4: 10 kHz
-        case 't': newMode = MODE_TRACK; trackingArr = 19U;  break; // TIM4: 50 kHz
+        case 'r': newMode = MODE_TRACK; timerArr = 999U; break; // TIM4: 1 kHz
+        case 's': newMode = MODE_TRACK; timerArr = 99U;  break; // TIM4: 10 kHz
+        case 't': newMode = MODE_TRACK; timerArr = 19U;  break; // TIM4: 50 kHz
+        case 'u': newMode = MODE_ADC_AUTO; timerPsc = 2399U; timerArr = 3499U; break; // 20 Sa/s
+        case 'v': newMode = MODE_ADC_AUTO; timerPsc = 2399U; timerArr = 199U;  break; // 350 Sa/s
         default: return;
     }
-    if(newMode != MODE_TRACK && appMode == newMode && (newMode != MODE_SD || decRatio == newRatio)) return;
+    if(newMode != MODE_TRACK && newMode != MODE_ADC_AUTO && appMode == newMode &&
+       (newMode != MODE_SD || decRatio == newRatio)) return;
+    uint8_t oldMode = appMode;
 
     /* Suppress both acquisition ISRs while changing clocks and resetting filters. */
     uint32_t primask = __get_PRIMASK(); __disable_irq();
     appMode = MODE_SWITCH;
     trackingStreamEnabled = 0U;
     __set_PRIMASK(primask);
-    HAL_NVIC_DisableIRQ(EXTI3_IRQn); // External clock is not needed in TRACK mode
+    HAL_NVIC_DisableIRQ(EXTI3_IRQn); // Neither internal timer mode needs external clock
     (void)HAL_TIM_Base_Stop_IT(&htim4);
-    (void)HAL_ADC_Stop_IT(&hadc1);
+    if(HAL_ADC_Stop_IT(&hadc1) != HAL_OK) Error_Handler();
+    __HAL_ADC_CLEAR_FLAG(&hadc1, ADC_FLAG_EOC | ADC_FLAG_EOS | ADC_FLAG_OVR);
+    HAL_NVIC_ClearPendingIRQ(ADC1_2_IRQn);
 
     primask = __get_PRIMASK(); __disable_irq();
     samplePending = 0U; adcReady = 0U;
@@ -286,19 +313,30 @@ static void appChangeMode(uint8_t cmd){
     txHead = (uint16_t)(txTail + (txBusy ? txActive : 0U));
     __set_PRIMASK(primask);
 
+    /* Restore software triggering before returning to SAR/SD. No change to
+     * channel, resolution, sampling time, or any of the ADC filter settings. */
+    if((oldMode == MODE_ADC_AUTO) != (newMode == MODE_ADC_AUTO)){
+        hadc1.Init.ExternalTrigConv = (newMode == MODE_ADC_AUTO) ? ADC_EXTERNALTRIG_T4_TRGO : ADC_SOFTWARE_START;
+        hadc1.Init.ExternalTrigConvEdge = (newMode == MODE_ADC_AUTO) ? ADC_EXTERNALTRIGCONVEDGE_RISING : ADC_EXTERNALTRIGCONVEDGE_NONE;
+        if(HAL_ADC_Init(&hadc1) != HAL_OK) Error_Handler();
+    }
+
     if(newMode == MODE_SD) appResetFilters(newRatio);
+    __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
+    HAL_NVIC_ClearPendingIRQ(EXTI3_IRQn);
     if(newMode == MODE_TRACK){
-        __HAL_TIM_SET_AUTORELOAD(&htim4, trackingArr);
-        __HAL_TIM_SET_COUNTER(&htim4, 0U);
-        __HAL_TIM_CLEAR_FLAG(&htim4, TIM_FLAG_UPDATE);
-        __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
-        HAL_NVIC_ClearPendingIRQ(EXTI3_IRQn);
+        appConfigureTIM4(timerPsc, timerArr, TIM_TRGO_RESET);
         appMode = MODE_TRACK;
         trackingStreamEnabled = 1U;
-        (void)HAL_TIM_Base_Start_IT(&htim4);
+        if(HAL_TIM_Base_Start_IT(&htim4) != HAL_OK) Error_Handler();
+    }else if(newMode == MODE_ADC_AUTO){
+        appConfigureTIM4(timerPsc, timerArr, TIM_TRGO_UPDATE);
+        appMode = MODE_ADC_AUTO;
+        /* Arm ADC once; each TIM4 update triggers exactly one conversion.
+         * Timer IRQ is not enabled. ADC completion IRQ queues the sample. */
+        if(HAL_ADC_Start_IT(&hadc1) != HAL_OK) Error_Handler();
+        if(HAL_TIM_Base_Start(&htim4) != HAL_OK) Error_Handler();
     }else{
-        __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
-        HAL_NVIC_ClearPendingIRQ(EXTI3_IRQn);
         appMode = newMode; // EXTI3 handles SAR, RAW and SD
         HAL_NVIC_EnableIRQ(EXTI3_IRQn);
     }
@@ -320,8 +358,23 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
 
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc){
     if(hadc != &hadc1) return;
-    sampleAdc = (uint16_t)HAL_ADC_GetValue(hadc);
-    adcReady = 1;
+    uint16_t value = (uint16_t)HAL_ADC_GetValue(hadc);
+    uint8_t mode = appMode;
+    if(mode == MODE_ADC_AUTO){
+        /* One ASCII ADC code per sample, CRLF terminated (no filter columns). */
+        uint8_t line[14];
+        uint16_t pos = lineAppendInt(line, 0U, (int32_t)value);
+        line[pos++] = '\r';
+        line[pos++] = '\n';
+        (void)txQueueBytes(line, pos);
+    }else if(mode == MODE_SAR || mode == MODE_SD){
+        sampleAdc = value;
+        adcReady = 1U;
+    }
+}
+
+void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *hadc){
+    if(hadc == &hadc1 && appMode == MODE_ADC_AUTO) appAdcErrors++;
 }
 
 static void myDelayUs(uint32_t time){
@@ -372,7 +425,7 @@ void EXTI3_IRQHandler(void){
     if(__HAL_GPIO_EXTI_GET_IT(SD_CLK_Pin) == 0U) return;
     __HAL_GPIO_EXTI_CLEAR_IT(SD_CLK_Pin);
     uint8_t mode = appMode;
-    if(mode == MODE_TRACK || mode == MODE_SWITCH) return;
+    if(mode != MODE_SAR && mode != MODE_RAW && mode != MODE_SD) return;
 
     uint8_t bit = ((SD_DOUT_GPIO_Port->IDR & SD_DOUT_Pin) != 0U) ? 1U : 0U;
     if(mode == MODE_RAW){

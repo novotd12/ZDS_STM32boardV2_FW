@@ -1,8 +1,9 @@
-../Core/Src/main.c:306:6:HAL_UART_RxCpltCallback	2
-../Core/Src/main.c:313:6:HAL_UART_TxCpltCallback	2
-../Core/Src/main.c:321:6:HAL_ADC_ConvCpltCallback	2
-../Core/Src/main.c:371:6:EXTI3_IRQHandler	18
-../Core/Src/main.c:411:6:HAL_TIM_PeriodElapsedCallback	13
-../Core/Src/main.c:498:6:SystemClock_Config	3
-../Core/Src/main.c:434:5:main	61
-../Core/Src/main.c:917:6:Error_Handler	1
+../Core/Src/main.c:344:6:HAL_UART_RxCpltCallback	2
+../Core/Src/main.c:351:6:HAL_UART_TxCpltCallback	2
+../Core/Src/main.c:359:6:HAL_ADC_ConvCpltCallback	18
+../Core/Src/main.c:376:6:HAL_ADC_ErrorCallback	3
+../Core/Src/main.c:424:6:EXTI3_IRQHandler	16
+../Core/Src/main.c:464:6:HAL_TIM_PeriodElapsedCallback	13
+../Core/Src/main.c:551:6:SystemClock_Config	3
+../Core/Src/main.c:487:5:main	74
+../Core/Src/main.c:970:6:Error_Handler	1
